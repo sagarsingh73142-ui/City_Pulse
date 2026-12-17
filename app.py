@@ -35,7 +35,7 @@ except ImportError:  # PostgreSQL driver is needed only when DATABASE_URL is con
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, g, jsonify, render_template, request, session
+from flask import Flask, g, jsonify, render_template, render_template_string, request, session
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -106,6 +106,40 @@ ANDROID_SHA256_FINGERPRINTS = [
     for fp in os.getenv("ANDROID_SHA256_FINGERPRINTS", "").split(",")
     if fp.strip()
 ]
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default)).strip() or default))
+    except ValueError:
+        return default
+
+
+def _safe_https_url(raw_url: str | None, fallback: str) -> str:
+    candidate = str(raw_url or "").strip()[:500]
+    if not candidate:
+        return fallback
+    parsed = urlsplit(candidate)
+    if parsed.scheme == "https" and parsed.netloc:
+        return candidate
+    return fallback
+
+
+def _app_version_config() -> dict:
+    return {
+        "latest_version_code": _env_int("ANDROID_LATEST_VERSION_CODE", 3),
+        "latest_version_name": os.getenv("ANDROID_LATEST_VERSION_NAME", "2.0.0").strip()[:40] or "2.0.0",
+        "min_supported_version_code": _env_int("ANDROID_MIN_VERSION_CODE", 1),
+        "release_notes": os.getenv("ANDROID_UPDATE_NOTES", "").strip()[:500],
+        "download_url": _safe_https_url(
+            os.getenv("ANDROID_UPDATE_URL"),
+            "https://city-pulse-ku3v.onrender.com/download",
+        ),
+        "apk_url": _safe_https_url(
+            os.getenv("ANDROID_APK_DOWNLOAD_URL"),
+            "https://github.com/sagarsingh73142-ui/City_Pulse/releases/latest",
+        ),
+    }
 
 
 def now_string() -> str:
@@ -811,6 +845,90 @@ def api_config():
     })
 
 
+@app.get("/api/app-version")
+def api_app_version():
+    cfg = _app_version_config()
+    return jsonify({
+        "latest_version_code": cfg["latest_version_code"],
+        "latest_version_name": cfg["latest_version_name"],
+        "min_supported_version_code": cfg["min_supported_version_code"],
+        "download_url": cfg["download_url"],
+        "release_notes": cfg["release_notes"],
+    }), 200
+
+
+@app.get("/download")
+def download_android_apk():
+    cfg = _app_version_config()
+    return render_template_string(
+        """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Download CityPulse Android App</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      padding: 20px; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #182b57, #060b16 62%);
+      color: #f8fafc;
+    }
+    .card {
+      width: 100%; max-width: 440px; padding: 28px 24px; border-radius: 20px;
+      background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(148, 163, 184, 0.22);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .badge {
+      display: inline-block; padding: 5px 12px; border-radius: 999px; font-size: 12px;
+      font-weight: 700; letter-spacing: 0.04em; background: rgba(59, 130, 246, 0.18);
+      color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.35);
+    }
+    h1 { margin: 14px 0 8px; font-size: 26px; }
+    p { margin: 0 0 16px; color: #cbd5e1; line-height: 1.5; font-size: 15px; }
+    .notes {
+      padding: 12px 14px; border-radius: 12px; background: rgba(30, 41, 59, 0.75);
+      border: 1px solid rgba(148, 163, 184, 0.16); color: #e2e8f0; font-size: 14px;
+      margin-bottom: 18px;
+    }
+    .btn {
+      display: block; width: 100%; text-align: center; text-decoration: none;
+      padding: 14px 18px; border-radius: 12px; font-weight: 700; font-size: 15px;
+      color: #ffffff; background: linear-gradient(135deg, #3b82f6, #6366f1);
+      margin-bottom: 10px;
+    }
+    .btn-secondary {
+      background: transparent; border: 1px solid rgba(148, 163, 184, 0.35); color: #cbd5e1;
+    }
+    .steps { margin: 16px 0 0; padding-left: 18px; color: #94a3b8; font-size: 13px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">CITYPULSE ANDROID · v{{ version_name }} (BUILD {{ version_code }})</span>
+    <h1>Install or Update CityPulse</h1>
+    <p>Get the latest signed CityPulse APK straight from Chrome. Updates install right over your existing app without losing your account.</p>
+    {% if release_notes %}
+    <div class="notes"><strong>What's new:</strong> {{ release_notes }}</div>
+    {% endif %}
+    <a class="btn" href="{{ apk_url }}">Download CityPulse APK →</a>
+    <a class="btn btn-secondary" href="/">Open Web App Instead</a>
+    <ol class="steps">
+      <li>Tap <strong>Download CityPulse APK</strong> above.</li>
+      <li>Open the downloaded <code>.apk</code> file from Chrome's download bar.</li>
+      <li>If asked, allow installs from Chrome once and tap <strong>Install / Update</strong>.</li>
+    </ol>
+  </main>
+</body>
+</html>""",
+        version_name=cfg["latest_version_name"],
+        version_code=cfg["latest_version_code"],
+        release_notes=cfg["release_notes"],
+        apk_url=cfg["apk_url"],
+    ), 200
+
+
 @app.get("/api/me")
 def api_me():
     user = current_user()
@@ -1443,6 +1561,111 @@ def update_my_business_photo():
     conn.commit()
     conn.close()
     return jsonify({"message": "Shop photo updated.", "photo_url": photo_url, "business_id": row["id"]}), 200
+
+
+def _owned_merchant_business(conn, user: dict):
+    if str(user.get("provider")) == "demo":
+        row = business_exists(conn, 1)
+    else:
+        row = conn.execute("SELECT * FROM businesses WHERE owner_user_id = ?", (str(user.get("id")),)).fetchone()
+    if not row:
+        return None, (jsonify({"error": "Business not found."}), 404)
+    if not _merchant_owns_business(user, row):
+        return None, (jsonify({"error": "You can only manage your own business."}), 403)
+    return row, None
+
+
+@app.post("/api/my-business/services")
+@require_merchant
+def add_my_business_service():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()[:100]
+    if len(name) < 2:
+        return jsonify({"error": "Enter a service name (at least 2 characters)."}), 400
+    try:
+        duration = float(data.get("duration", 15))
+    except (TypeError, ValueError):
+        duration = 15.0
+    if duration < 1 or duration > 240:
+        return jsonify({"error": "Estimated duration must be between 1 and 240 minutes."}), 400
+
+    user = current_user() or {}
+    conn = get_db()
+    row, err_resp = _owned_merchant_business(conn, user)
+    if err_resp:
+        conn.close()
+        return err_resp
+
+    existing = conn.execute(
+        "SELECT id FROM services WHERE business_id = ? AND LOWER(name) = LOWER(?)",
+        (row["id"], name),
+    ).fetchone()
+    if existing:
+        conn.close()
+        return jsonify({"error": "That service already exists for your business."}), 409
+
+    cur = conn.execute(
+        "INSERT INTO services(business_id, name, current_estimated_duration) VALUES (?, ?, ?)"
+        + (" RETURNING id" if DATABASE_URL else ""),
+        (row["id"], name, round(duration, 1)),
+    )
+    service_id = cur.fetchone()["id"] if DATABASE_URL else cur.lastrowid
+    conn.commit()
+    services = conn.execute(
+        "SELECT id, name, current_estimated_duration FROM services WHERE business_id = ? ORDER BY id",
+        (row["id"],),
+    ).fetchall()
+    created = next((dict(s) for s in services if s["id"] == service_id), {"id": service_id, "name": name, "current_estimated_duration": round(duration, 1)})
+    conn.close()
+    return jsonify({
+        "message": f"Added service '{name}'.",
+        "service": created,
+        "services": [dict(s) for s in services],
+    }), 201
+
+
+@app.delete("/api/my-business/services/<int:service_id>")
+@require_merchant
+def delete_my_business_service(service_id):
+    user = current_user() or {}
+    conn = get_db()
+    row, err_resp = _owned_merchant_business(conn, user)
+    if err_resp:
+        conn.close()
+        return err_resp
+
+    target = conn.execute(
+        "SELECT id, name FROM services WHERE id = ? AND business_id = ?",
+        (service_id, row["id"]),
+    ).fetchone()
+    if not target:
+        conn.close()
+        return jsonify({"error": "Service not found."}), 404
+
+    total_services = conn.execute(
+        "SELECT COUNT(*) FROM services WHERE business_id = ?",
+        (row["id"],),
+    ).fetchone()[0]
+    if total_services <= 1:
+        conn.close()
+        return jsonify({"error": "Keep at least one service active for your business."}), 409
+
+    active_tickets = conn.execute(
+        "SELECT COUNT(*) FROM queue_tickets WHERE service_id = ? AND status IN ('pending_confirmation', 'waiting', 'in_service')",
+        (service_id,),
+    ).fetchone()[0]
+    if active_tickets > 0:
+        conn.close()
+        return jsonify({"error": "Complete or clear active bookings for this service before removing it."}), 409
+
+    conn.execute("DELETE FROM services WHERE id = ? AND business_id = ?", (service_id, row["id"]))
+    conn.commit()
+    services = conn.execute(
+        "SELECT id, name, current_estimated_duration FROM services WHERE business_id = ? ORDER BY id",
+        (row["id"],),
+    ).fetchall()
+    conn.close()
+    return jsonify({"message": f"Removed '{target['name']}'.", "services": [dict(s) for s in services]}), 200
 
 
 @app.get("/api/businesses/<int:business_id>/reviews")
