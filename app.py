@@ -100,6 +100,9 @@ SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip()
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USERNAME).strip()
 SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "false").lower() == "true"
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_FROM or SMTP_USERNAME).strip()
 ANDROID_PACKAGE_NAME = os.getenv("ANDROID_PACKAGE_NAME", "com.citypulse.app").strip()
 ANDROID_SHA256_FINGERPRINTS = [
     fp.strip().upper()
@@ -1089,19 +1092,68 @@ def _reset_code_hash(email: str, code: str) -> str:
     return hmac.new(app.config["SECRET_KEY"].encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+def _email_delivery_configured() -> bool:
+    sender = EMAIL_FROM or SMTP_FROM or SMTP_USERNAME
+    if BREVO_API_KEY and sender:
+        return True
+    if RESEND_API_KEY and sender:
+        return True
+    return bool(SMTP_HOST and (SMTP_FROM or SMTP_USERNAME))
+
+
 def _send_reset_email(recipient: str, code: str) -> None:
-    if not (SMTP_HOST and SMTP_FROM):
-        raise RuntimeError("Password reset email is not configured. Add SMTP_HOST and SMTP_FROM to .env.")
-    message = EmailMessage()
-    message["Subject"] = "Your CityPulse password reset code"
-    message["From"] = SMTP_FROM
-    message["To"] = recipient
-    message.set_content(
+    sender = EMAIL_FROM or SMTP_FROM or SMTP_USERNAME
+    subject = "Your CityPulse password reset code"
+    body_text = (
         "We received a request to reset your CityPulse password.\n\n"
         f"Your 6-digit verification code is: {code}\n\n"
         "Enter this code in CityPulse within 15 minutes to choose a new password. "
         "If you did not request this, ignore this email."
     )
+    if BREVO_API_KEY and sender:
+        resp = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={
+                "api-key": BREVO_API_KEY,
+                "Content-Type": "application/json",
+                "accept": "application/json",
+            },
+            json={
+                "sender": {"name": "CityPulse", "email": sender},
+                "to": [{"email": recipient}],
+                "subject": subject,
+                "textContent": body_text,
+            },
+            timeout=10,
+        )
+        if resp.status_code not in (200, 201, 202):
+            raise RuntimeError(f"Brevo API error ({resp.status_code}): {resp.text[:200]}")
+        return
+    if RESEND_API_KEY and sender:
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {RESEND_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": f"CityPulse <{sender}>",
+                "to": [recipient],
+                "subject": subject,
+                "text": body_text,
+            },
+            timeout=10,
+        )
+        if resp.status_code not in (200, 201, 202):
+            raise RuntimeError(f"Resend API error ({resp.status_code}): {resp.text[:200]}")
+        return
+    if not (SMTP_HOST and sender):
+        raise RuntimeError("Password reset email is not configured. Set BREVO_API_KEY/RESEND_API_KEY or SMTP settings.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content(body_text)
     if SMTP_USE_SSL:
         with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10) as server:
             if SMTP_USERNAME:
@@ -1130,8 +1182,8 @@ def auth_forgot_password():
     limited_email = _rate_limit_response("forgot_acct", f"{ip}:{email}", 5, 900)
     if limited_email:
         return limited_email
-    if not (SMTP_HOST and SMTP_FROM):
-        return jsonify({"error": "Password reset email is not configured yet. Configure SMTP_HOST, SMTP_FROM, SMTP_PORT, SMTP_USERNAME and SMTP_PASSWORD in .env."}), 503
+    if not _email_delivery_configured():
+        return jsonify({"error": "Password reset email is not configured yet. Configure BREVO_API_KEY (or SMTP settings) in Render Environment."}), 503
     conn = get_db()
     row = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
     if row:
@@ -1144,10 +1196,10 @@ def auth_forgot_password():
         conn.commit()
         try:
             _send_reset_email(email, code)
-        except (OSError, smtplib.SMTPException, RuntimeError):
+        except (OSError, smtplib.SMTPException, RuntimeError, requests.RequestException):
             app.logger.exception("Unable to send CityPulse password reset email")
             conn.close()
-            return jsonify({"error": "Could not send the verification code email. Check the SMTP settings in .env."}), 502
+            return jsonify({"error": "Could not send the verification code email. Check your email API or SMTP settings."}), 502
     conn.close()
     # Same response whether or not the email exists to reduce account enumeration.
     return jsonify({"message": "If an account exists for that email, a 6-digit verification code has been sent."}), 200
