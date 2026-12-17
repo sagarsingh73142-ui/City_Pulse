@@ -9,13 +9,22 @@ import os
 import sqlite3
 import uuid
 import hashlib
+import hmac
+import base64
+import json
+import re
 import secrets
 import smtplib
+import threading
+import time
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from functools import wraps
 
+from urllib.parse import urlsplit
+
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
@@ -26,7 +35,7 @@ except ImportError:  # PostgreSQL driver is needed only when DATABASE_URL is con
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, g, jsonify, render_template, request, session
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -36,18 +45,55 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 from calibration import update_service_ema, calculate_dynamic_queue_wait
 from ai_service import get_ai_ticket_modifier
 
+_WEAK_SECRET_DEFAULTS = {
+    "",
+    "citypulse-dev-only-change-this-secret",
+    "replace-this-with-a-long-random-secret",
+}
+_IS_CLOUD_PROD = (
+    os.getenv("RENDER", "").lower() == "true"
+    or os.getenv("REQUIRE_STRONG_SECRET", "").lower() == "true"
+)
+_configured_secret = os.getenv("SESSION_SECRET", "").strip()
+if _configured_secret in _WEAK_SECRET_DEFAULTS or len(_configured_secret) < 24:
+    if _IS_CLOUD_PROD:
+        raise RuntimeError(
+            "SESSION_SECRET must be set to a strong random value (at least 24 characters) in production."
+        )
+    # Never fall back to a static repo string that could be used to forge tokens.
+    _configured_secret = secrets.token_urlsafe(48)
+
 app = Flask(__name__)
+if _IS_CLOUD_PROD or os.getenv("BEHIND_PROXY", "").lower() == "true":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+_default_cookie_secure = "true" if _IS_CLOUD_PROD else "false"
 app.config.update(
-    SECRET_KEY=os.getenv("SESSION_SECRET", "citypulse-dev-only-change-this-secret"),
+    SECRET_KEY=_configured_secret,
+    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", _default_cookie_secure).lower() == "true",
     PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,
     JSON_SORT_KEYS=False,
 )
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_ALLOWED_CLIENT_IDS = {
+    cid.strip()
+    for cid in [
+        GOOGLE_CLIENT_ID,
+        *os.getenv("GOOGLE_CLIENT_IDS", "").split(","),
+        *os.getenv("GOOGLE_ANDROID_CLIENT_ID", "").split(","),
+    ]
+    if cid.strip()
+}
 DEMO_LOGIN_ENABLED = os.getenv("ENABLE_DEMO_LOGIN", "true").lower() == "true"
 MERCHANT_EMAILS = {email.strip().lower() for email in os.getenv("MERCHANT_EMAILS", "").split(",") if email.strip()}
+FCM_PROJECT_ID = os.getenv("FCM_PROJECT_ID", "").strip()
+FCM_SERVICE_ACCOUNT_JSON = os.getenv("FCM_SERVICE_ACCOUNT_JSON", "").strip()
+FCM_ACCESS_TOKEN = os.getenv("FCM_ACCESS_TOKEN", "").strip()
+FCM_SERVER_KEY = os.getenv("FCM_SERVER_KEY", "").strip()
+JWT_TTL_SECONDS = 60 * 60 * 24 * 30
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip()
@@ -92,7 +138,8 @@ def ensure_schema() -> None:
                 status TEXT NOT NULL DEFAULT 'open',
                 current_queue INTEGER NOT NULL DEFAULT 0,
                 active_counters INTEGER NOT NULL DEFAULT 1,
-                owner_user_id TEXT
+                owner_user_id TEXT,
+                photo_url TEXT
             )""")
             conn.execute("""CREATE TABLE IF NOT EXISTS services (
                 id BIGSERIAL PRIMARY KEY,
@@ -117,6 +164,7 @@ def ensure_schema() -> None:
                 merchant_response TEXT
             )""")
             conn.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS owner_user_id TEXT")
+            conn.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS photo_url TEXT")
             conn.execute("ALTER TABLE queue_tickets ADD COLUMN IF NOT EXISTS customer_key TEXT")
             conn.execute("ALTER TABLE queue_tickets ADD COLUMN IF NOT EXISTS merchant_response TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_business_status_created ON queue_tickets(business_id, status, created_at, id)")
@@ -127,8 +175,10 @@ def ensure_schema() -> None:
                 email TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'customer',
+                token_version INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             )""")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email))")
             conn.execute("""CREATE TABLE IF NOT EXISTS password_reset_tokens (
                 id BIGSERIAL PRIMARY KEY,
@@ -136,9 +186,42 @@ def ensure_schema() -> None:
                 token_hash TEXT NOT NULL UNIQUE,
                 expires_at TEXT NOT NULL,
                 used_at TEXT,
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             )""")
+            conn.execute("ALTER TABLE password_reset_tokens ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_reset_tokens_user ON password_reset_tokens(user_id, expires_at)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS revoked_tokens (
+                jti TEXT PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS rate_limits (
+                bucket TEXT PRIMARY KEY,
+                count INTEGER NOT NULL,
+                reset_at BIGINT NOT NULL
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS device_tokens (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                customer_key TEXT,
+                fcm_token TEXT NOT NULL UNIQUE,
+                platform TEXT NOT NULL DEFAULT 'android',
+                updated_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_customer_key ON device_tokens(customer_key)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS reviews (
+                id BIGSERIAL PRIMARY KEY,
+                business_id BIGINT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+                user_id TEXT,
+                author_name TEXT NOT NULL,
+                rating INTEGER NOT NULL,
+                service_name TEXT,
+                comment TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_reviews_business_created ON reviews(business_id, created_at, id)")
             count = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()[0]
             if count == 0:
                 seed = [
@@ -176,7 +259,8 @@ def ensure_schema() -> None:
             status TEXT NOT NULL DEFAULT 'open',
             current_queue INTEGER NOT NULL DEFAULT 0,
             active_counters INTEGER NOT NULL DEFAULT 1,
-            owner_user_id TEXT
+            owner_user_id TEXT,
+            photo_url TEXT
         )""")
         conn.execute("""CREATE TABLE IF NOT EXISTS services (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,6 +288,8 @@ def ensure_schema() -> None:
         business_columns = {row[1] for row in conn.execute("PRAGMA table_info(businesses)").fetchall()}
         if "owner_user_id" not in business_columns:
             conn.execute("ALTER TABLE businesses ADD COLUMN owner_user_id TEXT")
+        if "photo_url" not in business_columns:
+            conn.execute("ALTER TABLE businesses ADD COLUMN photo_url TEXT")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(queue_tickets)").fetchall()}
         if "customer_key" not in columns:
             conn.execute("ALTER TABLE queue_tickets ADD COLUMN customer_key TEXT")
@@ -217,18 +303,58 @@ def ensure_schema() -> None:
             email TEXT NOT NULL UNIQUE COLLATE NOCASE,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'customer',
+            token_version INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL
         )""")
+        user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "token_version" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
         conn.execute("""CREATE TABLE IF NOT EXISTS password_reset_tokens (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             token_hash TEXT NOT NULL UNIQUE,
             expires_at TEXT NOT NULL,
             used_at TEXT,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )""")
+        reset_columns = {row[1] for row in conn.execute("PRAGMA table_info(password_reset_tokens)").fetchall()}
+        if "failed_attempts" not in reset_columns:
+            conn.execute("ALTER TABLE password_reset_tokens ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reset_tokens_user ON password_reset_tokens(user_id, expires_at)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS revoked_tokens (
+            jti TEXT PRIMARY KEY,
+            expires_at TEXT NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS rate_limits (
+            bucket TEXT PRIMARY KEY,
+            count INTEGER NOT NULL,
+            reset_at INTEGER NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS device_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            customer_key TEXT,
+            fcm_token TEXT NOT NULL UNIQUE,
+            platform TEXT NOT NULL DEFAULT 'android',
+            updated_at TEXT NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_customer_key ON device_tokens(customer_key)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            user_id TEXT,
+            author_name TEXT NOT NULL,
+            rating INTEGER NOT NULL,
+            service_name TEXT,
+            comment TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reviews_business_created ON reviews(business_id, created_at, id)")
         count = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()[0]
         if count == 0:
             conn.executemany(
@@ -256,8 +382,234 @@ def ensure_schema() -> None:
 ensure_schema()
 
 
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    padding = "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(value + padding)
+
+
+def issue_auth_token(user: dict, customer_key: str, token_version: int = 1) -> str:
+    payload = {
+        "user": user,
+        "customer_key": customer_key,
+        "jti": secrets.token_hex(12),
+        "tv": int(token_version),
+        "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = _b64url_encode(raw)
+    sig = hmac.new(app.config["SECRET_KEY"].encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    return f"cp1.{body}.{_b64url_encode(sig)}"
+
+
+def decode_auth_token(token: str) -> dict | None:
+    if not token or not token.startswith("cp1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, body, sig = parts
+    expected = hmac.new(app.config["SECRET_KEY"].encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    if not hmac.compare_digest(sig, _b64url_encode(expected)):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or int(payload.get("exp", 0)) < int(time.time()):
+        return None
+    if not isinstance(payload.get("user"), dict):
+        return None
+    return payload
+
+
+def _revoke_token_jti(jti: str | None, exp_ts: int | None = None) -> None:
+    if not jti:
+        return
+    exp_dt = datetime.fromtimestamp(int(exp_ts or (time.time() + TOKEN_TTL_SECONDS)), tz=timezone.utc)
+    exp_str = exp_dt.replace(tzinfo=None, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    now = now_string()
+    conn = get_db()
+    try:
+        conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (now,))
+        if DATABASE_URL:
+            conn.execute(
+                "INSERT INTO revoked_tokens(jti, expires_at) VALUES (?, ?) "
+                "ON CONFLICT (jti) DO NOTHING RETURNING jti",
+                (jti, exp_str),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_tokens(jti, expires_at) VALUES (?, ?)",
+                (jti, exp_str),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _user_token_version_valid(user: dict, token_tv: int | None) -> bool:
+    if user.get("provider") != "password":
+        return True
+    raw_id = str(user.get("id") or "")
+    if not raw_id.startswith("account-"):
+        return False
+    try:
+        numeric_id = int(raw_id.removeprefix("account-"))
+    except ValueError:
+        return False
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT token_version FROM users WHERE id = ?", (numeric_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return False
+    expected_tv = int(row["token_version"] or 1)
+    # Legacy tokens without tv default to version 1 until password reset/logout-all bumps tv.
+    presented_tv = int(token_tv) if token_tv is not None else 1
+    return presented_tv == expected_tv
+
+
+def _is_payload_active(payload: dict) -> bool:
+    jti = payload.get("jti")
+    if jti:
+        conn = get_db()
+        try:
+            revoked = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (str(jti),)).fetchone()
+        finally:
+            conn.close()
+        if revoked:
+            return False
+    return _user_token_version_valid(payload.get("user") or {}, payload.get("tv"))
+
+
+def _bearer_payload() -> dict | None:
+    cached = getattr(g, "_citypulse_bearer_payload", None)
+    if cached is not None:
+        return cached or None
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        g._citypulse_bearer_payload = False
+        return None
+    token = auth_header[7:].strip()
+    payload = decode_auth_token(token)
+    if payload and not _is_payload_active(payload):
+        payload = None
+    g._citypulse_bearer_payload = payload if payload else False
+    return payload
+
+
 def current_user():
-    return session.get("user")
+    payload = _bearer_payload()
+    if payload:
+        return payload.get("user")
+    sess_user = session.get("user")
+    if not isinstance(sess_user, dict):
+        return None
+    cached_ok = getattr(g, "_citypulse_session_valid", None)
+    if cached_ok is None:
+        cached_ok = _user_token_version_valid(sess_user, session.get("token_version"))
+        if not cached_ok:
+            session.clear()
+        g._citypulse_session_valid = cached_ok
+    return sess_user if cached_ok else None
+
+
+def _client_ip() -> str:
+    return (request.remote_addr or "unknown")[:64]
+
+
+def _rate_limit_response(scope: str, identifier: str, limit: int, window_seconds: int):
+    now_ts = int(time.time())
+    bucket = f"{scope}:{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:32]}"
+    conn = get_db()
+    try:
+        if secrets.randbelow(40) == 0:
+            conn.execute("DELETE FROM rate_limits WHERE reset_at < ?", (now_ts,))
+        row = conn.execute("SELECT count, reset_at FROM rate_limits WHERE bucket = ?", (bucket,)).fetchone()
+        if row is None or int(row["reset_at"]) <= now_ts:
+            reset_at = now_ts + window_seconds
+            if DATABASE_URL:
+                conn.execute(
+                    "INSERT INTO rate_limits(bucket, count, reset_at) VALUES (?, 1, ?) "
+                    "ON CONFLICT (bucket) DO UPDATE SET count = 1, reset_at = EXCLUDED.reset_at "
+                    "RETURNING bucket",
+                    (bucket, reset_at),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO rate_limits(bucket, count, reset_at) VALUES (?, 1, ?)",
+                    (bucket, reset_at),
+                )
+            conn.commit()
+            return None
+        current_count = int(row["count"])
+        if current_count >= limit:
+            retry_after = max(1, int(row["reset_at"]) - now_ts)
+            resp = jsonify({"error": f"Too many requests. Please wait {retry_after} seconds and try again."})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+        conn.execute("UPDATE rate_limits SET count = count + 1 WHERE bucket = ?", (bucket,))
+        conn.commit()
+        return None
+    finally:
+        conn.close()
+
+
+def _merchant_owns_business(user: dict | None, biz) -> bool:
+    if not user or not biz:
+        return False
+    if user.get("provider") == "demo":
+        return DEMO_LOGIN_ENABLED and (not biz["owner_user_id"] or int(biz["id"]) == 1)
+    return bool(biz["owner_user_id"]) and str(biz["owner_user_id"]) == str(user.get("id"))
+
+
+@app.before_request
+def _security_before_request():
+    g.csp_nonce = secrets.token_urlsafe(16)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return jsonify({"error": "Cross-site requests are not allowed."}), 403
+            origin = (request.headers.get("Origin") or "").strip()
+            if origin:
+                parsed = urlsplit(origin)
+                if parsed.netloc != request.host:
+                    return jsonify({"error": "Cross-origin requests are not allowed."}), 403
+
+
+@app.after_request
+def _security_after_request(response):
+    nonce = getattr(g, "csp_nonce", "")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(self), camera=(), microphone=()")
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if (response.mimetype or "").startswith("text/html"):
+        nonce_src = f"'nonce-{nonce}' " if nonce else ""
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            f"script-src 'self' {nonce_src}https://accounts.google.com https://cdn.jsdelivr.net; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://accounts.google.com; "
+            "img-src 'self' data: https://images.unsplash.com https://lh3.googleusercontent.com; "
+            "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com; "
+            "frame-src https://accounts.google.com; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
+    return response
 
 
 def require_login(fn):
@@ -282,11 +634,105 @@ def require_merchant(fn):
 
 
 def ensure_customer_key() -> str:
+    payload = _bearer_payload()
+    if payload and payload.get("customer_key"):
+        return str(payload["customer_key"])
     key = session.get("customer_key")
     if not key:
         key = str(uuid.uuid4())
         session["customer_key"] = key
     return key
+
+
+def _resolve_fcm_v1_token() -> str:
+    if FCM_ACCESS_TOKEN:
+        return FCM_ACCESS_TOKEN
+    if not FCM_SERVICE_ACCOUNT_JSON:
+        return ""
+    try:
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+
+        raw = FCM_SERVICE_ACCOUNT_JSON.strip()
+        if raw.startswith("{"):
+            info = json.loads(raw)
+            creds = service_account.Credentials.from_service_account_info(
+                info, scopes=["https://www.googleapis.com/auth/firebase.messaging"]
+            )
+        else:
+            creds = service_account.Credentials.from_service_account_file(
+                raw, scopes=["https://www.googleapis.com/auth/firebase.messaging"]
+            )
+        creds.refresh(GoogleAuthRequest())
+        return creds.token or ""
+    except Exception:
+        app.logger.debug("Unable to load FCM v1 service account token", exc_info=True)
+        return ""
+
+
+def _fcm_configured() -> bool:
+    return bool((FCM_PROJECT_ID and (FCM_ACCESS_TOKEN or FCM_SERVICE_ACCOUNT_JSON)) or FCM_SERVER_KEY)
+
+
+def _dispatch_fcm(tokens: list[str], title: str, body: str, data: dict | None = None) -> None:
+    if not tokens or not _fcm_configured():
+        return
+
+    def _send():
+        payload_data = {str(k): str(v) for k, v in (data or {}).items()}
+        v1_token = _resolve_fcm_v1_token() if FCM_PROJECT_ID else ""
+        for fcm_token in tokens:
+            try:
+                if FCM_PROJECT_ID and v1_token:
+                    requests.post(
+                        f"https://fcm.googleapis.com/v1/projects/{FCM_PROJECT_ID}/messages:send",
+                        headers={
+                            "Authorization": f"Bearer {v1_token}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "message": {
+                                "token": fcm_token,
+                                "notification": {"title": title, "body": body},
+                                "data": payload_data,
+                                "android": {"priority": "HIGH"},
+                            }
+                        },
+                        timeout=5,
+                    )
+                elif FCM_SERVER_KEY:
+                    requests.post(
+                        "https://fcm.googleapis.com/fcm/send",
+                        headers={
+                            "Authorization": f"key={FCM_SERVER_KEY}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "to": fcm_token,
+                            "notification": {"title": title, "body": body},
+                            "data": payload_data,
+                            "priority": "high",
+                        },
+                        timeout=5,
+                    )
+            except requests.RequestException:
+                app.logger.debug("FCM push dispatch failed", exc_info=True)
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def notify_user_devices(conn, *, user_id: str | None = None, customer_key: str | None = None, title: str, body: str, data: dict | None = None) -> None:
+    if not _fcm_configured():
+        return
+    tokens: list[str] = []
+    if user_id:
+        rows = conn.execute("SELECT fcm_token FROM device_tokens WHERE user_id = ?", (str(user_id),)).fetchall()
+        tokens.extend(r["fcm_token"] for r in rows)
+    if customer_key:
+        rows = conn.execute("SELECT fcm_token FROM device_tokens WHERE customer_key = ?", (str(customer_key),)).fetchall()
+        tokens.extend(r["fcm_token"] for r in rows)
+    deduped = list(dict.fromkeys(t for t in tokens if t))
+    _dispatch_fcm(deduped, title, body, data)
 
 
 def ticket_display(ticket: sqlite3.Row | dict) -> dict:
@@ -314,7 +760,12 @@ def business_exists(conn, business_id):
 
 @app.get("/")
 def home():
-    return render_template("index.html", google_client_id=GOOGLE_CLIENT_ID, demo_login_enabled=DEMO_LOGIN_ENABLED)
+    return render_template(
+        "index.html",
+        google_client_id=GOOGLE_CLIENT_ID,
+        demo_login_enabled=DEMO_LOGIN_ENABLED,
+        csp_nonce=getattr(g, "csp_nonce", ""),
+    )
 
 
 @app.get("/manifest.json")
@@ -353,15 +804,19 @@ def health():
 
 @app.get("/api/config")
 def api_config():
-    return jsonify({"google_client_id": GOOGLE_CLIENT_ID, "demo_login_enabled": DEMO_LOGIN_ENABLED})
+    return jsonify({
+        "google_client_id": GOOGLE_CLIENT_ID,
+        "google_enabled": bool(GOOGLE_ALLOWED_CLIENT_IDS),
+        "demo_login_enabled": DEMO_LOGIN_ENABLED,
+    })
 
 
 @app.get("/api/me")
 def api_me():
     user = current_user()
     if not user:
-        return jsonify({"authenticated": False, "google_enabled": bool(GOOGLE_CLIENT_ID), "demo_login_enabled": DEMO_LOGIN_ENABLED})
-    return jsonify({"authenticated": True, "user": user, "google_enabled": bool(GOOGLE_CLIENT_ID), "demo_login_enabled": DEMO_LOGIN_ENABLED})
+        return jsonify({"authenticated": False, "google_enabled": bool(GOOGLE_ALLOWED_CLIENT_IDS), "demo_login_enabled": DEMO_LOGIN_ENABLED})
+    return jsonify({"authenticated": True, "user": user, "google_enabled": bool(GOOGLE_ALLOWED_CLIENT_IDS), "demo_login_enabled": DEMO_LOGIN_ENABLED})
 
 
 @app.post("/api/auth/guest")
@@ -369,6 +824,9 @@ def auth_guest():
     """Local/demo login. This is intentionally not a password-authenticated account."""
     if not DEMO_LOGIN_ENABLED:
         return jsonify({"error": "Demo login is disabled. Please use Google sign-in or an account."}), 403
+    limited = _rate_limit_response("guest", _client_ip(), 20, 600)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     role = data.get("role", "customer")
     if role not in ("customer", "merchant"):
@@ -378,8 +836,8 @@ def auth_guest():
     display_name = supplied_name or default_name
     session.clear()
     session.permanent = bool(data.get("remember", True))
-    session["customer_key"] = str(uuid.uuid4())
-    session["user"] = {
+    customer_key = str(uuid.uuid4())
+    user_payload = {
         "id": f"demo-{role}-{uuid.uuid4().hex[:8]}",
         "name": display_name,
         "email": None,
@@ -387,12 +845,21 @@ def auth_guest():
         "provider": "demo",
         "role": role,
     }
-    return jsonify({"authenticated": True, "user": session["user"]}), 200
+    session["customer_key"] = customer_key
+    session["user"] = user_payload
+    return jsonify({
+        "authenticated": True,
+        "user": user_payload,
+        "token": issue_auth_token(user_payload, customer_key),
+    }), 200
 
 
 @app.post("/api/auth/register")
 def auth_register():
     """Register a customer or create a merchant account with its business profile."""
+    limited = _rate_limit_response("register_ip", _client_ip(), 10, 900)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     name = str(data.get("name") or "").strip()[:100]
     email = str(data.get("email") or "").strip().lower()[:254]
@@ -412,6 +879,9 @@ def auth_register():
     services = [str(x).strip()[:100] for x in (data.get("services") or []) if str(x).strip()][:20]
     if role == "merchant" and (len(business_name) < 2 or len(city) < 2 or not category or not services):
         return jsonify({"error": "Enter your business name, city, category and at least one service."}), 400
+    photo_url, photo_err = _validate_shop_photo(data.get("photo_url")) if role == "merchant" else (None, None)
+    if photo_err:
+        return jsonify({"error": photo_err}), 400
     conn = get_db()
     try:
         cur = conn.execute(
@@ -422,8 +892,8 @@ def auth_register():
         user_key = f"account-{user_id}"
         if role == "merchant":
             business_cur = conn.execute(
-                "INSERT INTO businesses(name,category,city,status,owner_user_id) VALUES (?,?,?,'open',?)" + (" RETURNING id" if DATABASE_URL else ""),
-                (business_name, category, city, user_key),
+                "INSERT INTO businesses(name,category,city,status,owner_user_id,photo_url) VALUES (?,?,?,'open',?,?)" + (" RETURNING id" if DATABASE_URL else ""),
+                (business_name, category, city, user_key, photo_url),
             )
             business_id = business_cur.fetchone()["id"] if DATABASE_URL else business_cur.lastrowid
             conn.executemany(
@@ -437,22 +907,36 @@ def auth_register():
     conn.close()
     session.clear()
     session.permanent = bool(data.get("remember", True))
-    session["customer_key"] = user_key
-    session["user"] = {
+    user_payload = {
         "id": user_key, "name": name, "email": email,
         "picture": None, "provider": "password", "role": role
     }
-    return jsonify({"authenticated": True, "user": session["user"]}), 201
+    session["customer_key"] = user_key
+    session["user"] = user_payload
+    session["token_version"] = 1
+    return jsonify({
+        "authenticated": True,
+        "user": user_payload,
+        "token": issue_auth_token(user_payload, user_key, token_version=1),
+    }), 201
 
 
 @app.post("/api/auth/login")
 def auth_password_login():
+    ip = _client_ip()
+    limited_ip = _rate_limit_response("login_ip", ip, 30, 600)
+    if limited_ip:
+        return limited_ip
     data = request.get_json(silent=True) or {}
     email = str(data.get("email") or "").strip().lower()[:254]
     password = str(data.get("password") or "")
     requested_role = data.get("role", "customer")
     if requested_role not in ("customer", "merchant"):
         return jsonify({"error": "Invalid account type."}), 400
+    if email:
+        limited_acct = _rate_limit_response("login_acct", f"{ip}:{email}", 10, 600)
+        if limited_acct:
+            return limited_acct
     conn = get_db()
     row = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
     conn.close()
@@ -462,21 +946,29 @@ def auth_password_login():
         return jsonify({"error": "This account is not authorized for the selected workspace. Merchants must be authorized by the CityPulse administrator."}), 403
     session.clear()
     session.permanent = bool(data.get("remember", True))
-    session["customer_key"] = f"account-{row['id']}"
-    session["user"] = {
-        "id": f"account-{row['id']}", "name": row["name"],
+    customer_key = f"account-{row['id']}"
+    token_version = int(row["token_version"] or 1)
+    user_payload = {
+        "id": customer_key, "name": row["name"],
         "email": row["email"], "picture": None, "provider": "password",
         "role": row["role"]
     }
-    return jsonify({"authenticated": True, "user": session["user"]}), 200
+    session["customer_key"] = customer_key
+    session["user"] = user_payload
+    session["token_version"] = token_version
+    return jsonify({
+        "authenticated": True,
+        "user": user_payload,
+        "token": issue_auth_token(user_payload, customer_key, token_version=token_version),
+    }), 200
 
 
-_reset_failed_attempts: dict[str, int] = {}
 MAX_RESET_CODE_ATTEMPTS = 5
 
 
 def _reset_code_hash(email: str, code: str) -> str:
-    return hashlib.sha256(f"{email.strip().lower()}:{code.strip()}".encode("utf-8")).hexdigest()
+    msg = f"{email.strip().lower()}:{code.strip()}".encode("utf-8")
+    return hmac.new(app.config["SECRET_KEY"].encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
 def _send_reset_email(recipient: str, code: str) -> None:
@@ -509,10 +1001,17 @@ def _send_reset_email(recipient: str, code: str) -> None:
 
 @app.post("/api/auth/forgot-password")
 def auth_forgot_password():
+    ip = _client_ip()
+    limited_ip = _rate_limit_response("forgot_ip", ip, 15, 900)
+    if limited_ip:
+        return limited_ip
     data = request.get_json(silent=True) or {}
     email = str(data.get("email") or "").strip().lower()[:254]
     if "@" not in email:
         return jsonify({"error": "Enter a valid email address."}), 400
+    limited_email = _rate_limit_response("forgot_acct", f"{ip}:{email}", 5, 900)
+    if limited_email:
+        return limited_email
     if not (SMTP_HOST and SMTP_FROM):
         return jsonify({"error": "Password reset email is not configured yet. Configure SMTP_HOST, SMTP_FROM, SMTP_PORT, SMTP_USERNAME and SMTP_PASSWORD in .env."}), 503
     conn = get_db()
@@ -525,7 +1024,6 @@ def auth_forgot_password():
         conn.execute("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL", (now, row["id"]))
         conn.execute("INSERT INTO password_reset_tokens(user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?)", (row["id"], token_hash, expires, now))
         conn.commit()
-        _reset_failed_attempts.pop(email, None)
         try:
             _send_reset_email(email, code)
         except (OSError, smtplib.SMTPException, RuntimeError):
@@ -539,12 +1037,19 @@ def auth_forgot_password():
 
 @app.post("/api/auth/reset-password")
 def auth_reset_password():
+    ip = _client_ip()
+    limited_ip = _rate_limit_response("reset_ip", ip, 20, 900)
+    if limited_ip:
+        return limited_ip
     data = request.get_json(silent=True) or {}
     email = str(data.get("email") or "").strip().lower()[:254]
     code = str(data.get("code") or data.get("token") or "").strip()
     password = str(data.get("password") or "")
     if "@" not in email:
         return jsonify({"error": "Enter a valid email address."}), 400
+    limited_acct = _rate_limit_response("reset_acct", f"{ip}:{email}", 10, 900)
+    if limited_acct:
+        return limited_acct
     if not code.isdigit() or len(code) != 6:
         return jsonify({"error": "Enter the 6-digit verification code sent to your email."}), 400
     if len(password) < 8:
@@ -560,28 +1065,47 @@ def auth_reset_password():
         ORDER BY rt.id DESC LIMIT 1
     """, (email, token_hash, now)).fetchone()
     if not row:
-        attempts = _reset_failed_attempts.get(email, 0) + 1
-        _reset_failed_attempts[email] = attempts
-        if attempts >= MAX_RESET_CODE_ATTEMPTS:
-            user_row = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
-            if user_row:
-                conn.execute("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL", (now, user_row["id"]))
+        active_token = conn.execute("""
+            SELECT rt.id AS reset_id, rt.failed_attempts FROM password_reset_tokens rt
+            JOIN users u ON u.id = rt.user_id
+            WHERE LOWER(u.email) = LOWER(?) AND rt.used_at IS NULL AND rt.expires_at >= ?
+            ORDER BY rt.id DESC LIMIT 1
+        """, (email, now)).fetchone()
+        if active_token:
+            next_attempts = int(active_token["failed_attempts"] or 0) + 1
+            if next_attempts >= MAX_RESET_CODE_ATTEMPTS:
+                conn.execute(
+                    "UPDATE password_reset_tokens SET failed_attempts = ?, used_at = ? WHERE id = ?",
+                    (next_attempts, now, active_token["reset_id"]),
+                )
                 conn.commit()
-            conn.close()
-            return jsonify({"error": "Too many incorrect attempts. Please request a new verification code."}), 429
+                conn.close()
+                return jsonify({"error": "Too many incorrect attempts. Please request a new verification code."}), 429
+            conn.execute(
+                "UPDATE password_reset_tokens SET failed_attempts = ? WHERE id = ?",
+                (next_attempts, active_token["reset_id"]),
+            )
+            conn.commit()
         conn.close()
         return jsonify({"error": "That verification code is invalid or has expired. Please check it or request a new code."}), 400
-    _reset_failed_attempts.pop(email, None)
-    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(password), row["user_id"]))
+    # Invalidate every active token & cookie session on password change.
+    conn.execute(
+        "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?",
+        (generate_password_hash(password), row["user_id"]),
+    )
     conn.execute("UPDATE password_reset_tokens SET used_at = ? WHERE id = ?", (now, row["reset_id"]))
     conn.commit()
     conn.close()
+    session.clear()
     return jsonify({"message": "Password reset successfully. You can now sign in."}), 200
 
 
 @app.post("/api/auth/google")
 def auth_google():
-    if not GOOGLE_CLIENT_ID:
+    limited = _rate_limit_response("google_ip", _client_ip(), 20, 600)
+    if limited:
+        return limited
+    if not GOOGLE_ALLOWED_CLIENT_IDS:
         return jsonify({"error": "Google sign-in has not been configured yet. Add GOOGLE_CLIENT_ID to your .env file."}), 503
     data = request.get_json(silent=True) or {}
     credential = data.get("credential")
@@ -597,20 +1121,32 @@ def auth_google():
         if verify_response.status_code != 200:
             return jsonify({"error": "Google could not verify this sign-in. Please try again."}), 401
         profile = verify_response.json()
-        if profile.get("aud") != GOOGLE_CLIENT_ID or profile.get("email_verified") not in (True, "true") or not profile.get("sub"):
+        valid_iss = profile.get("iss") in (None, "accounts.google.com", "https://accounts.google.com")
+        if not valid_iss or profile.get("aud") not in GOOGLE_ALLOWED_CLIENT_IDS or profile.get("email_verified") not in (True, "true") or not profile.get("sub"):
             return jsonify({"error": "Google sign-in verification failed for this application."}), 401
+        requested_role = data.get("role", "customer")
+        if requested_role not in ("customer", "merchant"):
+            return jsonify({"error": "Invalid role selection."}), 400
+        if requested_role == "merchant" and (profile.get("email") or "").lower() not in MERCHANT_EMAILS:
+            return jsonify({"error": "This Google account is not enabled for merchant access yet."}), 403
         session.clear()
         session.permanent = bool(data.get("remember", True))
-        session["customer_key"] = f"google:{profile['sub']}"
-        session["user"] = {
+        customer_key = f"google:{profile['sub']}"
+        user_payload = {
             "id": profile["sub"],
             "name": profile.get("name") or profile.get("email", "CityPulse User").split("@")[0],
             "email": profile.get("email"),
             "picture": profile.get("picture"),
             "provider": "google",
-            "role": "customer",
+            "role": requested_role,
         }
-        return jsonify({"authenticated": True, "user": session["user"]}), 200
+        session["customer_key"] = customer_key
+        session["user"] = user_payload
+        return jsonify({
+            "authenticated": True,
+            "user": user_payload,
+            "token": issue_auth_token(user_payload, customer_key),
+        }), 200
     except requests.RequestException:
         app.logger.exception("Google token verification request failed")
         return jsonify({"error": "Could not reach Google to verify sign-in. Try again."}), 502
@@ -623,7 +1159,7 @@ def auth_role():
     role = data.get("role")
     if role not in ("customer", "merchant"):
         return jsonify({"error": "Invalid account view."}), 400
-    existing_user = session.get("user", {})
+    existing_user = current_user() or {}
     if role == "merchant":
         provider = existing_user.get("provider")
         if provider == "demo":
@@ -640,43 +1176,190 @@ def auth_role():
                 return jsonify({"error": "This account is not registered as a merchant."}), 403
         else:
             return jsonify({"error": "This account is not authorized for merchant access."}), 403
-    user = dict(session["user"])
+    user = dict(existing_user)
     user["role"] = role
-    session["user"] = user
-    ensure_customer_key()
-    return jsonify({"user": user}), 200
+    customer_key = ensure_customer_key()
+    token_version = 1
+    if user.get("provider") == "password":
+        conn = get_db()
+        tv_row = conn.execute(
+            "SELECT token_version FROM users WHERE id = ?",
+            (str(user.get("id", "")).removeprefix("account-"),),
+        ).fetchone()
+        conn.close()
+        if tv_row:
+            token_version = int(tv_row["token_version"] or 1)
+    payload = _bearer_payload()
+    if payload:
+        _revoke_token_jti(payload.get("jti"), payload.get("exp"))
+    if session.get("user"):
+        session["user"] = user
+        session["token_version"] = token_version
+    return jsonify({"user": user, "token": issue_auth_token(user, customer_key, token_version=token_version)}), 200
 
 
 @app.post("/api/auth/logout")
 def auth_logout():
+    data = request.get_json(silent=True) or {}
+    fcm_token = str(data.get("fcm_token") or data.get("token") or "").strip()[:512]
+    if fcm_token:
+        conn = get_db()
+        conn.execute("DELETE FROM device_tokens WHERE fcm_token = ?", (fcm_token,))
+        conn.commit()
+        conn.close()
+    payload = _bearer_payload()
+    if payload:
+        _revoke_token_jti(payload.get("jti"), payload.get("exp"))
     session.clear()
     return jsonify({"ok": True}), 200
+
+
+@app.post("/api/auth/logout-all")
+@require_login
+def auth_logout_all():
+    user = current_user() or {}
+    payload = _bearer_payload()
+    if payload:
+        _revoke_token_jti(payload.get("jti"), payload.get("exp"))
+    if user.get("provider") == "password":
+        raw_id = str(user.get("id") or "")
+        if raw_id.startswith("account-"):
+            conn = get_db()
+            conn.execute(
+                "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+                (raw_id.removeprefix("account-"),),
+            )
+            conn.commit()
+            conn.close()
+    session.clear()
+    return jsonify({"ok": True, "message": "Signed out from all active sessions."}), 200
+
+
+@app.post("/api/devices/register")
+@require_login
+def register_device():
+    data = request.get_json(silent=True) or {}
+    fcm_token = str(data.get("fcm_token") or data.get("token") or "").strip()[:512]
+    platform = str(data.get("platform") or "android").strip().lower()[:20] or "android"
+    if not fcm_token:
+        return jsonify({"error": "Device push token is required."}), 400
+    user = current_user() or {}
+    user_id = str(user.get("id") or "")
+    customer_key = ensure_customer_key()
+    now = now_string()
+    conn = get_db()
+    existing = conn.execute("SELECT id FROM device_tokens WHERE fcm_token = ?", (fcm_token,)).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE device_tokens SET user_id = ?, customer_key = ?, platform = ?, updated_at = ? WHERE fcm_token = ?",
+            (user_id, customer_key, platform, now, fcm_token),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO device_tokens(user_id, customer_key, fcm_token, platform, updated_at) VALUES (?,?,?,?,?)",
+            (user_id, customer_key, fcm_token, platform, now),
+        )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True}), 200
+
+
+@app.delete("/api/devices/register")
+@require_login
+def unregister_device():
+    data = request.get_json(silent=True) or {}
+    fcm_token = str(data.get("fcm_token") or data.get("token") or "").strip()[:512]
+    user = current_user() or {}
+    conn = get_db()
+    if fcm_token:
+        conn.execute("DELETE FROM device_tokens WHERE fcm_token = ?", (fcm_token,))
+    else:
+        conn.execute("DELETE FROM device_tokens WHERE user_id = ?", (str(user.get("id") or ""),))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True}), 200
+
+
+_DATA_IMAGE_RE = re.compile(r"^data:image/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$", re.IGNORECASE)
+MAX_SHOP_PHOTO_DATA_LEN = 650_000
+
+
+def _validate_shop_photo(raw_photo) -> tuple[str | None, str | None]:
+    """Validate and normalize an uploaded shop photo (data URI or HTTPS URL)."""
+    if raw_photo is None:
+        return None, None
+    cleaned = str(raw_photo).strip()
+    if not cleaned:
+        return None, None
+    if cleaned.lower().startswith("data:"):
+        if len(cleaned) > MAX_SHOP_PHOTO_DATA_LEN:
+            return None, "Shop photo is too large. Please choose a smaller image (under 450 KB)."
+        m = _DATA_IMAGE_RE.match(cleaned)
+        if not m:
+            return None, "Only JPEG, PNG, or WebP shop photos are supported."
+        try:
+            base64.b64decode(m.group(2), validate=True)
+        except ValueError:
+            return None, "Uploaded shop photo is corrupted."
+        return cleaned, None
+    if len(cleaned) > 1000:
+        return None, "Photo URL is too long."
+    parsed = urlsplit(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return None, "Shop photo URL must start with https://."
+    return cleaned, None
+
+
+def _business_rating_summary(conn, business_id: int) -> tuple[float | None, int]:
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt, AVG(rating) AS avg_r FROM reviews WHERE business_id = ?",
+        (business_id,),
+    ).fetchone()
+    if not row:
+        return None, 0
+    cnt = int(row["cnt"] or 0)
+    avg_val = round(float(row["avg_r"]), 1) if cnt > 0 and row["avg_r"] is not None else None
+    return avg_val, cnt
 
 
 @app.get("/api/businesses")
 def api_get_businesses():
     city = (request.args.get("city") or "").strip()
     category = (request.args.get("category") or "").strip()
+    search_query = (request.args.get("q") or "").strip().lower()
     conn = get_db()
     query = "SELECT * FROM businesses WHERE 1=1"
     params = []
     if city:
-        query += " AND city = ?"
+        query += " AND LOWER(city) = LOWER(?)"
         params.append(city)
     if category:
-        query += " AND category = ?"
+        query += " AND LOWER(category) = LOWER(?)"
         params.append(category)
     rows = conn.execute(query + " ORDER BY name", params).fetchall()
     results = []
     for row in rows:
         item = dict(row)
         item.pop("owner_user_id", None)
+        services = conn.execute("SELECT id, name, current_estimated_duration FROM services WHERE business_id = ? ORDER BY id", (row["id"],)).fetchall()
+        service_list = [dict(s) for s in services]
+        if search_query:
+            haystack = " ".join([
+                str(item.get("name") or ""),
+                str(item.get("category") or ""),
+                str(item.get("city") or ""),
+                *[str(s.get("name") or "") for s in service_list],
+            ]).lower()
+            if search_query not in haystack:
+                continue
         item["current_queue"] = conn.execute(
             "SELECT COUNT(*) FROM queue_tickets WHERE business_id = ? AND status IN ('waiting','in_service')", (row["id"],)
         ).fetchone()[0]
-        services = conn.execute("SELECT id, name, current_estimated_duration FROM services WHERE business_id = ? ORDER BY id", (row["id"],)).fetchall()
-        item["services"] = [dict(s) for s in services]
+        item["services"] = service_list
         item["wait_stats"] = calculate_dynamic_queue_wait(row["id"])
+        avg_rating, review_count = _business_rating_summary(conn, row["id"])
+        item["avg_rating"] = avg_rating
+        item["review_count"] = review_count
         results.append(item)
     conn.close()
     return jsonify(results), 200
@@ -697,6 +1380,9 @@ def my_business():
     services = conn.execute("SELECT id,name,current_estimated_duration FROM services WHERE business_id = ? ORDER BY id", (row["id"],)).fetchall()
     business_data = dict(row)
     business_data.pop("owner_user_id", None)
+    avg_rating, review_count = _business_rating_summary(conn, row["id"])
+    business_data["avg_rating"] = avg_rating
+    business_data["review_count"] = review_count
     result = {"business": business_data, "services": [dict(item) for item in services]}
     conn.close()
     return jsonify(result), 200
@@ -712,6 +1398,9 @@ def create_my_business():
     services = [str(x).strip()[:100] for x in (data.get("services") or []) if str(x).strip()][:20]
     if len(name) < 2 or len(city) < 2 or not category or not services:
         return jsonify({"error": "Enter a business name, city, category and at least one service."}), 400
+    photo_url, photo_err = _validate_shop_photo(data.get("photo_url"))
+    if photo_err:
+        return jsonify({"error": photo_err}), 400
     user = current_user() or {}
     if user.get("provider") == "demo":
         return jsonify({"error": "Demo merchants use the sample business. Create a merchant account to register a separate business."}), 403
@@ -719,11 +1408,118 @@ def create_my_business():
     existing = conn.execute("SELECT id FROM businesses WHERE owner_user_id = ?", (str(user.get("id")),)).fetchone()
     if existing:
         conn.close(); return jsonify({"error": "A business is already registered to this account."}), 409
-    cur = conn.execute("INSERT INTO businesses(name,category,city,status,owner_user_id) VALUES (?,?,?,'open',?)" + (" RETURNING id" if DATABASE_URL else ""), (name,category,city,str(user.get("id"))))
+    cur = conn.execute(
+        "INSERT INTO businesses(name,category,city,status,owner_user_id,photo_url) VALUES (?,?,?,'open',?,?)" + (" RETURNING id" if DATABASE_URL else ""),
+        (name, category, city, str(user.get("id")), photo_url),
+    )
     business_id = cur.fetchone()["id"] if DATABASE_URL else cur.lastrowid
     conn.executemany("INSERT INTO services(business_id,name,current_estimated_duration) VALUES (?,?,15)", [(business_id, item) for item in services])
     conn.commit(); conn.close()
     return jsonify({"message": "Your business profile is ready.", "business_id": business_id}), 201
+
+
+@app.post("/api/my-business/photo")
+@require_merchant
+def update_my_business_photo():
+    data = request.get_json(silent=True) or {}
+    photo_url, photo_err = _validate_shop_photo(data.get("photo_url"))
+    if photo_err:
+        return jsonify({"error": photo_err}), 400
+    if not photo_url:
+        return jsonify({"error": "Please select a shop photo to upload."}), 400
+    user = current_user() or {}
+    conn = get_db()
+    if str(user.get("provider")) == "demo":
+        row = business_exists(conn, 1)
+    else:
+        row = conn.execute("SELECT * FROM businesses WHERE owner_user_id = ?", (str(user.get("id")),)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Business not found."}), 404
+    if not _merchant_owns_business(user, row):
+        conn.close()
+        return jsonify({"error": "You can only update your own business photo."}), 403
+    conn.execute("UPDATE businesses SET photo_url = ? WHERE id = ?", (photo_url, row["id"]))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": "Shop photo updated.", "photo_url": photo_url, "business_id": row["id"]}), 200
+
+
+@app.get("/api/businesses/<int:business_id>/reviews")
+def get_business_reviews(business_id):
+    conn = get_db()
+    biz = business_exists(conn, business_id)
+    if not biz:
+        conn.close()
+        return jsonify({"error": "Business not found."}), 404
+    rows = conn.execute("""
+        SELECT id, business_id, author_name, rating, service_name, comment, created_at
+        FROM reviews
+        WHERE business_id = ?
+        ORDER BY id DESC
+        LIMIT 50
+    """, (business_id,)).fetchall()
+    avg_rating, review_count = _business_rating_summary(conn, business_id)
+    conn.close()
+    return jsonify({
+        "business_id": business_id,
+        "avg_rating": avg_rating,
+        "review_count": review_count,
+        "reviews": [dict(r) for r in rows],
+    }), 200
+
+
+@app.post("/api/businesses/<int:business_id>/reviews")
+@require_login
+def add_business_review(business_id):
+    limited = _rate_limit_response("add_review", f"{_client_ip()}:{ensure_customer_key()}", 20, 900)
+    if limited:
+        return limited
+    data = request.get_json(silent=True) or {}
+    try:
+        rating = int(data.get("rating", 0))
+    except (TypeError, ValueError):
+        rating = 0
+    if rating < 1 or rating > 5:
+        return jsonify({"error": "Choose a star rating from 1 to 5."}), 400
+    comment = str(data.get("comment") or "").strip()[:600]
+    if len(comment) < 2:
+        return jsonify({"error": "Please write a short review before posting."}), 400
+    service_name = str(data.get("service_name") or "").strip()[:100] or "General Visit"
+    conn = get_db()
+    biz = business_exists(conn, business_id)
+    if not biz:
+        conn.close()
+        return jsonify({"error": "Business not found."}), 404
+    user = current_user() or {}
+    author_name = (str(user.get("name") or "").strip()[:80]) or "CityPulse Customer"
+    created_at = now_string()
+    cur = conn.execute(
+        """
+        INSERT INTO reviews(business_id, user_id, author_name, rating, service_name, comment, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """ + (" RETURNING id" if DATABASE_URL else ""),
+        (business_id, str(user.get("id") or ""), author_name, rating, service_name, comment, created_at),
+    )
+    review_id = cur.fetchone()["id"] if DATABASE_URL else cur.lastrowid
+    conn.commit()
+    avg_rating, review_count = _business_rating_summary(conn, business_id)
+    conn.close()
+    review_obj = {
+        "id": review_id,
+        "business_id": business_id,
+        "author_name": author_name,
+        "rating": rating,
+        "service_name": service_name,
+        "comment": comment,
+        "created_at": created_at,
+    }
+    return jsonify({
+        "message": f"Review posted ({rating}★)!",
+        "review": review_obj,
+        "avg_rating": avg_rating,
+        "review_count": review_count,
+    }), 201
 
 
 @app.get("/api/businesses/<int:business_id>/queue")
@@ -735,7 +1531,7 @@ def get_merchant_queue(business_id):
         conn.close()
         return jsonify({"error": "Business not found."}), 404
     user = current_user() or {}
-    if user.get("provider") != "demo" and biz["owner_user_id"] != str(user.get("id")):
+    if not _merchant_owns_business(user, biz):
         conn.close()
         return jsonify({"error": "You can only manage your own business."}), 403
     active = conn.execute("""
@@ -760,6 +1556,12 @@ def get_merchant_queue(business_id):
         SELECT COUNT(*) FROM queue_tickets WHERE business_id = ? AND status = 'completed'
         AND {completed_date_filter}
     """.format(completed_date_filter="completed_at::date = CURRENT_DATE" if DATABASE_URL else "date(completed_at) = date('now')"), (business_id,)).fetchone()[0]
+    completed_recent = conn.execute("""
+        SELECT q.*, s.name AS service_name, s.current_estimated_duration
+        FROM queue_tickets q JOIN services s ON q.service_id = s.id
+        WHERE q.business_id = ? AND q.status = 'completed'
+        ORDER BY q.completed_at DESC, q.id DESC LIMIT 25
+    """, (business_id,)).fetchall()
     biz = business_exists(conn, business_id)
     count = refresh_business_count(conn, business_id)
     conn.commit()
@@ -769,6 +1571,7 @@ def get_merchant_queue(business_id):
         "active_patron": ticket_display(active) if active else None,
         "waiting_list": [ticket_display(t) for t in waiting],
         "pending_bookings": [ticket_display(t) for t in pending],
+        "completed_list": [ticket_display(t) for t in completed_recent],
         "wait_stats": calculate_dynamic_queue_wait(business_id),
         "completed_today": completed_today,
     }), 200
@@ -792,7 +1595,7 @@ def add_walkin():
         conn.close()
         return jsonify({"error": "Business or service was not found."}), 404
     user = current_user() or {}
-    if user.get("provider") != "demo" and biz["owner_user_id"] != str(user.get("id")):
+    if not _merchant_owns_business(user, biz):
         conn.close(); return jsonify({"error": "You can only manage your own business."}), 403
     queue_position = conn.execute("SELECT COUNT(*) FROM queue_tickets WHERE business_id = ? AND status IN ('waiting','in_service')", (b_id,)).fetchone()[0] + 1
     display_name = f"#{queue_position}" if use_queue_number or not name else name
@@ -810,6 +1613,9 @@ def add_walkin():
 @app.post("/api/appointments")
 @require_login
 def book_appointment():
+    limited = _rate_limit_response("book_appt", f"{_client_ip()}:{ensure_customer_key()}", 20, 600)
+    if limited:
+        return limited
     data = request.get_json(silent=True) or {}
     try:
         b_id = int(data.get("business_id"))
@@ -839,6 +1645,14 @@ def book_appointment():
     """ + (" RETURNING id" if DATABASE_URL else ""), (b_id, s_id, name, notes, ai_modifier, now_string(), ensure_customer_key()))
     ticket_id = cursor.fetchone()["id"] if DATABASE_URL else cursor.lastrowid
     conn.commit()
+    if biz["owner_user_id"]:
+        notify_user_devices(
+            conn,
+            user_id=biz["owner_user_id"],
+            title="New CityPulse booking request",
+            body=f"{name} requested {service['name']}.",
+            data={"type": "booking_request", "ticket_id": ticket_id, "business_id": b_id},
+        )
     conn.close()
     return jsonify({
         "message": "Booking request sent. Waiting for the merchant to confirm.",
@@ -902,12 +1716,28 @@ def decide_booking(ticket_id):
     response_text = str(data.get("merchant_response") or "").strip()[:500]
     user = current_user() or {}
     biz = business_exists(conn, ticket["business_id"])
-    if user.get("provider") != "demo" and (not biz or biz["owner_user_id"] != str(user.get("id"))):
+    if not _merchant_owns_business(user, biz):
         conn.close(); return jsonify({"error": "You can only respond to bookings for your own business."}), 403
     conn.execute("UPDATE queue_tickets SET status = ?, merchant_response = ? WHERE id = ? AND status = 'pending_confirmation'", (new_status, response_text, ticket_id))
     if decision == "accept":
         refresh_business_count(conn, ticket["business_id"])
     conn.commit()
+    if ticket["customer_key"]:
+        biz_name = biz["name"] if biz else "CityPulse"
+        body = (
+            f"{biz_name} confirmed your spot in the queue."
+            if decision == "accept"
+            else f"{biz_name} could not confirm this request."
+        )
+        if response_text:
+            body = f"{body} {response_text}"
+        notify_user_devices(
+            conn,
+            customer_key=ticket["customer_key"],
+            title="Booking accepted" if decision == "accept" else "Booking declined",
+            body=body,
+            data={"type": "booking_decision", "ticket_id": ticket_id, "status": new_status},
+        )
     conn.close()
     return jsonify({
         "message": "Booking accepted. The customer has been notified." if decision == "accept" else "Booking declined. The customer has been notified.",
@@ -926,7 +1756,7 @@ def seat_customer(ticket_id):
         return jsonify({"error": "Ticket not found."}), 404
     user = current_user() or {}
     biz = business_exists(conn, ticket["business_id"])
-    if user.get("provider") != "demo" and (not biz or biz["owner_user_id"] != str(user.get("id"))):
+    if not _merchant_owns_business(user, biz):
         conn.close(); return jsonify({"error": "You can only manage bookings for your own business."}), 403
     now = now_string()
     cursor = conn.execute("UPDATE queue_tickets SET status = 'in_service', started_at = ? WHERE id = ? AND status = 'waiting'", (now, ticket_id))
@@ -934,7 +1764,29 @@ def seat_customer(ticket_id):
         conn.close()
         return jsonify({"error": "This customer is not waiting in the queue."}), 409
     refresh_business_count(conn, ticket["business_id"])
+    next_waiting = conn.execute("""
+        SELECT id, customer_key FROM queue_tickets
+        WHERE business_id = ? AND status = 'waiting'
+        ORDER BY created_at ASC, id ASC LIMIT 1
+    """, (ticket["business_id"],)).fetchone()
     conn.commit()
+    biz_name = biz["name"] if biz else "CityPulse"
+    if ticket["customer_key"]:
+        notify_user_devices(
+            conn,
+            customer_key=ticket["customer_key"],
+            title="It's your turn!",
+            body=f"{biz_name} is ready for you now.",
+            data={"type": "in_service", "ticket_id": ticket_id},
+        )
+    if next_waiting and next_waiting["customer_key"] and next_waiting["customer_key"] != ticket["customer_key"]:
+        notify_user_devices(
+            conn,
+            customer_key=next_waiting["customer_key"],
+            title="You're up next!",
+            body=f"You're #1 in the waiting line at {biz_name}.",
+            data={"type": "next_in_queue", "ticket_id": next_waiting["id"]},
+        )
     conn.close()
     return jsonify({"message": f"{ticket['customer_name']} is now being served."}), 200
 
@@ -949,7 +1801,7 @@ def complete_service(ticket_id):
         return jsonify({"error": "Ticket not found."}), 404
     user = current_user() or {}
     biz = business_exists(conn, ticket["business_id"])
-    if user.get("provider") != "demo" and (not biz or biz["owner_user_id"] != str(user.get("id"))):
+    if not _merchant_owns_business(user, biz):
         conn.close(); return jsonify({"error": "You can only manage bookings for your own business."}), 403
     if ticket["status"] != "in_service":
         conn.close()
@@ -964,6 +1816,15 @@ def complete_service(ticket_id):
     conn.execute("UPDATE queue_tickets SET status = 'completed', completed_at = ? WHERE id = ?", (done_at, ticket_id))
     refresh_business_count(conn, ticket["business_id"])
     conn.commit()
+    if ticket["customer_key"]:
+        biz_name = biz["name"] if biz else "CityPulse"
+        notify_user_devices(
+            conn,
+            customer_key=ticket["customer_key"],
+            title="Service completed",
+            body=f"Thanks for visiting {biz_name}!",
+            data={"type": "completed", "ticket_id": ticket_id},
+        )
     conn.close()
     new_ema = update_service_ema(ticket["service_id"], duration)
     return jsonify({"message": "Service completed.", "duration": round(duration, 1), "new_ema": new_ema}), 200
@@ -981,7 +1842,7 @@ def set_business_status(business_id):
     biz = business_exists(conn, business_id)
     if not biz:
         conn.close(); return jsonify({"error": "Business not found."}), 404
-    if user.get("provider") != "demo" and biz["owner_user_id"] != str(user.get("id")):
+    if not _merchant_owns_business(user, biz):
         conn.close(); return jsonify({"error": "You can only update your own business."}), 403
     cursor = conn.execute("UPDATE businesses SET status = ? WHERE id = ?", (status, business_id))
     conn.commit()
@@ -989,6 +1850,27 @@ def set_business_status(business_id):
     if cursor.rowcount == 0:
         return jsonify({"error": "Business not found."}), 404
     return jsonify({"message": f"Business status updated to {status}.", "status": status}), 200
+
+
+@app.errorhandler(404)
+def handle_404(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Endpoint not found."}), 404
+    return err
+
+
+@app.errorhandler(405)
+def handle_405(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Method not allowed."}), 405
+    return err
+
+
+@app.errorhandler(500)
+def handle_500(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Internal server error."}), 500
+    return err
 
 
 if __name__ == "__main__":
